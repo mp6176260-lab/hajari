@@ -1,6 +1,7 @@
 import cookieParser from "cookie-parser";
 import cors from "cors";
 import express from "express";
+import rateLimit from "express-rate-limit";
 import helmet from "helmet";
 import { env } from "./config/env.js";
 import { CSRF_HEADER_NAME } from "./lib/auth.js";
@@ -54,6 +55,17 @@ export function createApp() {
   app.use(csrfGuard);
 
   app.use("/health", healthRouter);
+
+  // Defense-in-depth rate limit for all API routes (health checks stay unthrottled).
+  const apiLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 300,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: { error: "Too many requests. Please wait a moment and try again.", code: "RATE_LIMITED" },
+  });
+  app.use("/api", apiLimiter);
+
   app.use("/api/auth", authRouter);
   app.use("/api/me", meRouter);
   app.use("/api/dashboard", dashboardRouter);

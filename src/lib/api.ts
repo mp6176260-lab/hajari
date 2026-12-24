@@ -41,7 +41,7 @@ export async function ensureCsrfToken(): Promise<string> {
   } catch {
     throw new ApiError(
       0,
-      "Cannot reach the backend API server. Make sure the backend is running (port 4000 locally) and try again.",
+      "Cannot reach the server. Please check your connection and try again.",
       "API_UNREACHABLE",
     );
   }
@@ -49,7 +49,7 @@ export async function ensureCsrfToken(): Promise<string> {
     throw new ApiError(
       res.status,
       res.status >= 500
-        ? "Cannot reach the backend API server. Start the backend server (backend/.env + npm run dev) or wait a moment if it is waking up."
+        ? "The server is temporarily unavailable or waking up. Please wait a moment and try again."
         : "Could not initialize security token.",
       res.status >= 500 ? "API_UNREACHABLE" : "CSRF_INIT_FAILED",
     );
