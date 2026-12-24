@@ -1,0 +1,175 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum UserRole {
+  CONTRACTOR
+  WORKER
+}
+
+enum AttendanceStatus {
+  PRESENT
+  HALF_DAY
+  ABSENT
+}
+
+enum PaymentType {
+  PAYMENT
+  BONUS
+  DEDUCTION
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  role         UserRole
+  email        String?  @unique @db.VarChar(254)
+  username     String?  @unique @db.VarChar(30)
+  passwordHash String   @map("password_hash")
+  fullName     String   @map("full_name") @db.VarChar(120)
+  businessName String?  @map("business_name") @db.VarChar(120)
+  phone        String?  @db.VarChar(30)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  managedWorkers  Worker[]         @relation("ContractorWorkers")
+  workerProfile   Worker?          @relation("WorkerUser")
+  locations       Location[]
+  attendance      Attendance[]
+  payments        Payment[]
+  advances        Advance[]
+  workAssignments WorkAssignment[]
+
+  @@index([role])
+  @@map("users")
+}
+
+model Worker {
+  id             String   @id @default(uuid()) @db.Uuid
+  contractorId   String   @map("contractor_id") @db.Uuid
+  userId         String?  @unique @map("user_id") @db.Uuid
+  username       String   @unique @db.VarChar(30)
+  fullName       String   @map("full_name") @db.VarChar(120)
+  phone          String?  @db.VarChar(30)
+  dailyWage      Decimal  @default(0) @map("daily_wage") @db.Decimal(12, 2)
+  openingBalance Decimal  @default(0) @map("opening_balance") @db.Decimal(14, 2)
+  carriedBalance Decimal  @default(0) @map("carried_balance") @db.Decimal(14, 2)
+  isActive       Boolean  @default(true) @map("is_active")
+  joinedOn       DateTime @default(now()) @map("joined_on") @db.Date
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  contractor      User             @relation("ContractorWorkers", fields: [contractorId], references: [id], onDelete: Cascade)
+  user            User?            @relation("WorkerUser", fields: [userId], references: [id], onDelete: SetNull)
+  attendance      Attendance[]
+  payments        Payment[]
+  advances        Advance[]
+  workAssignments WorkAssignment[]
+
+  @@unique([id, contractorId])
+  @@index([contractorId, fullName])
+  @@map("workers")
+}
+
+model Location {
+  id           String   @id @default(uuid()) @db.Uuid
+  contractorId String   @map("contractor_id") @db.Uuid
+  name         String   @db.VarChar(120)
+  address      String?  @db.VarChar(250)
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  contractor      User             @relation(fields: [contractorId], references: [id], onDelete: Cascade)
+  attendance      Attendance[]
+  workAssignments WorkAssignment[]
+
+  @@unique([id, contractorId])
+  @@unique([contractorId, name])
+  @@index([contractorId, name])
+  @@map("locations")
+}
+
+model WorkAssignment {
+  id           String    @id @default(uuid()) @db.Uuid
+  contractorId String    @map("contractor_id") @db.Uuid
+  workerId     String    @map("worker_id") @db.Uuid
+  locationId   String    @map("location_id") @db.Uuid
+  startDate    DateTime  @default(now()) @map("start_date") @db.Date
+  endDate      DateTime? @map("end_date") @db.Date
+  note         String?   @db.VarChar(200)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  contractor User     @relation(fields: [contractorId], references: [id], onDelete: Cascade)
+  worker     Worker   @relation(fields: [workerId, contractorId], references: [id, contractorId], onDelete: Cascade)
+  location   Location @relation(fields: [locationId, contractorId], references: [id, contractorId], onDelete: Cascade)
+
+  @@index([workerId, startDate(sort: Desc)])
+  @@index([locationId])
+  @@index([contractorId, startDate(sort: Desc)])
+  @@map("work_assignments")
+}
+
+model Attendance {
+  id           String           @id @default(uuid()) @db.Uuid
+  contractorId String           @map("contractor_id") @db.Uuid
+  workerId     String           @map("worker_id") @db.Uuid
+  locationId   String?          @map("location_id") @db.Uuid
+  workDate     DateTime         @map("work_date") @db.Date
+  status       AttendanceStatus
+  // Snapshot of worker's daily wage when this day was first marked so later wage changes never rewrite history.
+  dailyWage    Decimal          @default(0) @map("daily_wage") @db.Decimal(12, 2)
+  wageAmount   Decimal          @default(0) @map("wage_amount") @db.Decimal(12, 2)
+  note         String?          @db.VarChar(200)
+  createdAt    DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  contractor User      @relation(fields: [contractorId], references: [id], onDelete: Cascade)
+  worker     Worker    @relation(fields: [workerId, contractorId], references: [id, contractorId], onDelete: Cascade)
+  location   Location? @relation(fields: [locationId], references: [id], onDelete: SetNull)
+
+  @@unique([workerId, workDate])
+  @@index([contractorId, workDate])
+  @@index([locationId])
+  @@map("attendance")
+}
+
+model Payment {
+  id           String      @id @default(uuid()) @db.Uuid
+  contractorId String      @map("contractor_id") @db.Uuid
+  workerId     String      @map("worker_id") @db.Uuid
+  type         PaymentType @default(PAYMENT)
+  amount       Decimal     @db.Decimal(12, 2)
+  txnDate      DateTime    @default(now()) @map("txn_date") @db.Date
+  note         String?     @db.VarChar(200)
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  contractor User   @relation(fields: [contractorId], references: [id], onDelete: Cascade)
+  worker     Worker @relation(fields: [workerId, contractorId], references: [id, contractorId], onDelete: Cascade)
+
+  @@index([workerId, txnDate(sort: Desc), id])
+  @@index([contractorId, txnDate(sort: Desc), id])
+  @@map("payments")
+}
+
+model Advance {
+  id           String   @id @default(uuid()) @db.Uuid
+  contractorId String   @map("contractor_id") @db.Uuid
+  workerId     String   @map("worker_id") @db.Uuid
+  amount       Decimal  @db.Decimal(12, 2)
+  txnDate      DateTime @default(now()) @map("txn_date") @db.Date
+  note         String?  @db.VarChar(200)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  contractor User   @relation(fields: [contractorId], references: [id], onDelete: Cascade)
+  worker     Worker @relation(fields: [workerId, contractorId], references: [id, contractorId], onDelete: Cascade)
+
+  @@index([workerId, txnDate(sort: Desc), id])
+  @@index([contractorId, txnDate(sort: Desc), id])
+  @@map("advances")
+}

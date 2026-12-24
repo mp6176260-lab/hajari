@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1797339192317,
+      "tag": "0000_labour_system_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797339253475,
+      "tag": "0001_index_ownership_keys",
+      "breakpoints": true
+    }
+  ]
+}

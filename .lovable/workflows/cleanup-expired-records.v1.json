@@ -1,0 +1,50 @@
+{
+  "manifestVersion": 1,
+  "sdkVersion": "0.0.0-dev.76",
+  "workflowId": "cleanup-expired-records",
+  "description": "Removes attendance, money and assignment records older than 8 months.",
+  "workflowVersion": "v1",
+  "triggers": [
+    {
+      "id": "daily-cleanup",
+      "schedule": {
+        "cadence": {
+          "daily": {
+            "hours": [
+              2
+            ]
+          }
+        },
+        "timeZone": "Asia/Kolkata",
+        "enabled": true,
+        "overlapPolicy": "skip",
+        "input": {}
+      }
+    }
+  ],
+  "graph": {
+    "source": "inferred",
+    "scope": "handler",
+    "complete": true,
+    "nodes": [
+      {
+        "id": "node-0",
+        "label": "Remove expired records",
+        "step": {
+          "stepId": "remove-expired-records",
+          "description": "Deletes history older than 8 months for every contractor.\n- Removes attendance and money records dated more than 8 months ago.\n- Before removing them, adds their money effect to each worker's carried-forward balance, so balances stay the same.\n- Removes work assignments that ended more than 8 months ago; assignments still running are kept.\n- Never removes contractor or worker accounts, or locations.",
+          "executionPolicy": {
+            "maxAttempts": 3,
+            "retryBackoffStrategy": "WORKFLOW_MANIFEST_RETRY_BACKOFF_STRATEGY_V1_EXPONENTIAL",
+            "retryBaseMs": 2000,
+            "hasCustomShouldRetry": false
+          }
+        }
+      }
+    ],
+    "edges": [],
+    "diagnostics": []
+  },
+  "current": true,
+  "routePath": "/api/workflows"
+}
