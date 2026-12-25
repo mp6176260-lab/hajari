@@ -1,6 +1,7 @@
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { z } from "zod";
+import { env } from "../config/env.js";
 import {
   CSRF_COOKIE_NAME,
   clearSessionCookie,
@@ -12,6 +13,20 @@ import {
   verifyPassword,
 } from "../lib/auth.js";
 import { USERNAME_PATTERN, normalizeUsername } from "../lib/domain.js";
+import { isSmtpConfigured, sendPasswordResetOtpEmail } from "../lib/mailer.js";
+import {
+  OTP_MAX_ATTEMPTS,
+  OTP_PATTERN,
+  OTP_RESEND_COOLDOWN_SECONDS,
+  OTP_TTL_MINUTES,
+  OTP_TTL_SECONDS,
+  computeOtpExpiry,
+  generateNumericOtp,
+  getResendWaitSeconds,
+  hashOtp,
+  isOtpExpired,
+  verifyOtpHash,
+} from "../lib/otp.js";
 import { prisma } from "../lib/prisma.js";
 import { serializeUser } from "../lib/serializers.js";
 import { asyncHandler, parseBody, requireAuth, requireContractor } from "../middleware/auth.js";
@@ -51,6 +66,46 @@ const changePasswordSchema = z.object({
   current_password: z.string().min(1).max(72),
   new_password: z.string().min(8, "Password must be at least 8 characters.").max(72),
 });
+
+const otpRequestLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 8,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: {
+    error: "Too many OTP requests. Please wait a few minutes and try again.",
+    code: "OTP_RATE_LIMITED",
+  },
+});
+
+const otpVerifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: {
+    error: "Too many OTP verification attempts. Please wait a few minutes and try again.",
+    code: "OTP_RATE_LIMITED",
+  },
+});
+
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().email("Enter a valid email address.").max(254).transform((v) => v.toLowerCase()),
+});
+
+const verifyResetOtpSchema = z.object({
+  email: z.string().trim().email("Enter a valid email address.").max(254).transform((v) => v.toLowerCase()),
+  otp: z.string().trim().regex(OTP_PATTERN, "Enter the 6-digit OTP sent to your email."),
+});
+
+const resetPasswordSchema = z.object({
+  email: z.string().trim().email("Enter a valid email address.").max(254).transform((v) => v.toLowerCase()),
+  otp: z.string().trim().regex(OTP_PATTERN, "Enter the 6-digit OTP sent to your email."),
+  new_password: z.string().min(8, "Password must be at least 8 characters.").max(72),
+});
+
+const GENERIC_OTP_SENT_MESSAGE =
+  "If a contractor account exists for that email, a 6-digit OTP has been sent. It is valid for 3 minutes.";
 
 authRouter.get("/csrf", (req, res) => {
   const existing = req.cookies?.[CSRF_COOKIE_NAME];
@@ -161,5 +216,220 @@ authRouter.post(
     const passwordHash = await hashPassword(data.new_password);
     await prisma.user.update({ where: { id: user.id }, data: { passwordHash } });
     res.json({ ok: true });
+  }),
+);
+
+authRouter.post(
+  "/forgot-password",
+  otpRequestLimiter,
+  asyncHandler(async (req, res) => {
+    const data = parseBody(forgotPasswordSchema, req.body);
+    if (!isSmtpConfigured()) {
+      throw new AppError(
+        503,
+        "Password reset email is not configured on the server yet.",
+        "EMAIL_NOT_CONFIGURED",
+      );
+    }
+
+    const user = await prisma.user.findUnique({ where: { email: data.email } });
+    // Avoid disclosing whether an email is registered as a contractor account.
+    if (!user || user.role !== "CONTRACTOR") {
+      res.json({
+        ok: true,
+        message: GENERIC_OTP_SENT_MESSAGE,
+        expires_in_seconds: OTP_TTL_SECONDS,
+        resend_after_seconds: OTP_RESEND_COOLDOWN_SECONDS,
+      });
+      return;
+    }
+
+    const now = new Date();
+    const latestOtp = await prisma.passwordResetOtp.findFirst({
+      where: { userId: user.id, email: data.email, consumedAt: null },
+      orderBy: { createdAt: "desc" },
+    });
+    if (latestOtp && !isOtpExpired(latestOtp.expiresAt, now)) {
+      const waitSeconds = getResendWaitSeconds(latestOtp.createdAt, now);
+      if (waitSeconds > 0) {
+        res.json({
+          ok: true,
+          message: GENERIC_OTP_SENT_MESSAGE,
+          expires_in_seconds: Math.max(
+            1,
+            Math.ceil((latestOtp.expiresAt.getTime() - now.getTime()) / 1000),
+          ),
+          resend_after_seconds: waitSeconds,
+        });
+        return;
+      }
+    }
+
+    const otp = generateNumericOtp();
+    const otpHash = hashOtp(data.email, otp, env.jwtSecret);
+    const expiresAt = computeOtpExpiry(now);
+
+    const record = await prisma.$transaction(async (tx) => {
+      await tx.passwordResetOtp.updateMany({
+        where: { userId: user.id, consumedAt: null },
+        data: { consumedAt: now },
+      });
+      return tx.passwordResetOtp.create({
+        data: {
+          userId: user.id,
+          email: data.email,
+          otpHash,
+          expiresAt,
+        },
+      });
+    });
+
+    try {
+      await sendPasswordResetOtpEmail({
+        to: data.email,
+        recipientName: user.fullName,
+        otp,
+      });
+    } catch (err) {
+      console.error("Failed to send password reset OTP email:", err instanceof Error ? err.message : err);
+      await prisma.passwordResetOtp.delete({ where: { id: record.id } }).catch(() => undefined);
+      throw new AppError(
+        502,
+        "Could not send the OTP email right now. Please try again in a moment.",
+        "EMAIL_SEND_FAILED",
+      );
+    }
+
+    res.json({
+      ok: true,
+      message: GENERIC_OTP_SENT_MESSAGE,
+      expires_in_seconds: OTP_TTL_SECONDS,
+      resend_after_seconds: OTP_RESEND_COOLDOWN_SECONDS,
+    });
+  }),
+);
+
+authRouter.post(
+  "/verify-reset-otp",
+  otpVerifyLimiter,
+  asyncHandler(async (req, res) => {
+    const data = parseBody(verifyResetOtpSchema, req.body);
+    const now = new Date();
+
+    const record = await prisma.passwordResetOtp.findFirst({
+      where: { email: data.email, consumedAt: null },
+      orderBy: { createdAt: "desc" },
+    });
+    if (!record) {
+      throw new AppError(400, "No active OTP found. Please request a new OTP.", "OTP_NOT_FOUND");
+    }
+    if (isOtpExpired(record.expiresAt, now)) {
+      throw new AppError(
+        400,
+        `OTP has expired (valid for ${OTP_TTL_MINUTES} minutes). Please request a new OTP.`,
+        "OTP_EXPIRED",
+      );
+    }
+    if (record.attempts >= OTP_MAX_ATTEMPTS) {
+      throw new AppError(
+        429,
+        "Too many incorrect attempts. Please request a new OTP.",
+        "OTP_LOCKED",
+      );
+    }
+
+    if (!verifyOtpHash(data.email, data.otp, record.otpHash, env.jwtSecret)) {
+      await prisma.passwordResetOtp.update({
+        where: { id: record.id },
+        data: { attempts: { increment: 1 } },
+      });
+      const remaining = OTP_MAX_ATTEMPTS - (record.attempts + 1);
+      throw new AppError(
+        400,
+        remaining > 0
+          ? `Invalid OTP. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`
+          : "Invalid OTP. Please request a new OTP.",
+        remaining > 0 ? "OTP_INVALID" : "OTP_LOCKED",
+      );
+    }
+
+    res.json({
+      ok: true,
+      expires_at: record.expiresAt.toISOString(),
+    });
+  }),
+);
+
+authRouter.post(
+  "/reset-password",
+  otpVerifyLimiter,
+  asyncHandler(async (req, res) => {
+    const data = parseBody(resetPasswordSchema, req.body);
+    const now = new Date();
+
+    const record = await prisma.passwordResetOtp.findFirst({
+      where: { email: data.email, consumedAt: null },
+      orderBy: { createdAt: "desc" },
+      include: { user: { select: { id: true, role: true } } },
+    });
+    if (!record || record.user.role !== "CONTRACTOR") {
+      throw new AppError(400, "No active OTP found. Please request a new OTP.", "OTP_NOT_FOUND");
+    }
+    if (isOtpExpired(record.expiresAt, now)) {
+      throw new AppError(
+        400,
+        `OTP has expired (valid for ${OTP_TTL_MINUTES} minutes). Please request a new OTP.`,
+        "OTP_EXPIRED",
+      );
+    }
+    if (record.attempts >= OTP_MAX_ATTEMPTS) {
+      throw new AppError(
+        429,
+        "Too many incorrect attempts. Please request a new OTP.",
+        "OTP_LOCKED",
+      );
+    }
+
+    if (!verifyOtpHash(data.email, data.otp, record.otpHash, env.jwtSecret)) {
+      await prisma.passwordResetOtp.update({
+        where: { id: record.id },
+        data: { attempts: { increment: 1 } },
+      });
+      const remaining = OTP_MAX_ATTEMPTS - (record.attempts + 1);
+      throw new AppError(
+        400,
+        remaining > 0
+          ? `Invalid OTP. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`
+          : "Invalid OTP. Please request a new OTP.",
+        remaining > 0 ? "OTP_INVALID" : "OTP_LOCKED",
+      );
+    }
+
+    const passwordHash = await hashPassword(data.new_password);
+    const updated = await prisma.$transaction(async (tx) => {
+      const claim = await tx.passwordResetOtp.updateMany({
+        where: { id: record.id, consumedAt: null },
+        data: { consumedAt: now },
+      });
+      if (claim.count === 0) return false;
+      await tx.passwordResetOtp.updateMany({
+        where: { userId: record.userId, consumedAt: null },
+        data: { consumedAt: now },
+      });
+      await tx.user.update({
+        where: { id: record.userId },
+        data: { passwordHash },
+      });
+      return true;
+    });
+
+    if (!updated) {
+      throw new AppError(400, "This OTP has already been used. Please request a new OTP.", "OTP_USED");
+    }
+
+    res.json({
+      ok: true,
+      message: "Password reset successfully. Please sign in with your new password.",
+    });
   }),
 );

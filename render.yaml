@@ -28,3 +28,17 @@ services:
         value: "true"
       - key: ADMIN_CLEANUP_KEY
         generateValue: true
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "465"
+      - key: SMTP_SECURE
+        value: "true"
+      - key: SMTP_USER
+        value: sumitthakar88@gmail.com
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM_NAME
+        value: Digital Hajari Card
+      - key: SMTP_FROM_EMAIL
+        value: sumitthakar88@gmail.com

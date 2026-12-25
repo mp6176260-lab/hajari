@@ -18,6 +18,13 @@ const envSchema = z.object({
   COOKIE_SECURE: booleanString,
   COOKIE_DOMAIN: z.string().optional(),
   ADMIN_CLEANUP_KEY: z.string().optional(),
+  SMTP_HOST: z.string().default("smtp.gmail.com"),
+  SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(465),
+  SMTP_SECURE: z.enum(["true", "false"]).optional(),
+  SMTP_USER: z.string().optional(),
+  SMTP_PASS: z.string().optional(),
+  SMTP_FROM_NAME: z.string().default("Digital Hajari Card"),
+  SMTP_FROM_EMAIL: z.string().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -48,4 +55,15 @@ export const env = {
   cookieSecure,
   cookieDomain: data.COOKIE_DOMAIN?.trim() || undefined,
   adminCleanupKey: data.ADMIN_CLEANUP_KEY?.trim() || undefined,
+  smtp: {
+    host: data.SMTP_HOST.trim() || "smtp.gmail.com",
+    port: data.SMTP_PORT,
+    secure:
+      data.SMTP_SECURE !== undefined ? data.SMTP_SECURE === "true" : data.SMTP_PORT === 465,
+    user: data.SMTP_USER?.trim() || "",
+    // Gmail App Passwords are often copied with spaces ("xxxx xxxx xxxx xxxx").
+    pass: data.SMTP_PASS?.replace(/\s+/g, "") || "",
+    fromName: data.SMTP_FROM_NAME.trim() || "Digital Hajari Card",
+    fromEmail: data.SMTP_FROM_EMAIL?.trim() || data.SMTP_USER?.trim() || "",
+  },
 };

@@ -6,12 +6,21 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { Label } from "@/components/ui/label";
 import { ApiError, apiRequest, setCsrfToken } from "@/lib/api";
 import { sessionQuery, type SessionUser } from "@/lib/queries";
 
 type Mode = "signin" | "signup" | "forgot";
+type ForgotStep = "email" | "otp" | "password";
 type PortalRole = "contractor" | "worker";
+
+function formatCountdown(totalSeconds: number): string {
+  const clamped = Math.max(0, totalSeconds);
+  const minutes = Math.floor(clamped / 60);
+  const seconds = clamped % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
 
 export const Route = createFileRoute("/auth")({
   validateSearch: (s: Record<string, unknown>): { mode?: "signup"; role?: PortalRole } => {
@@ -45,6 +54,125 @@ function AuthPage() {
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
   const [businessName, setBusinessName] = useState("");
+  const [forgotStep, setForgotStep] = useState<ForgotStep>("email");
+  const [otp, setOtp] = useState("");
+  const [otpSecondsLeft, setOtpSecondsLeft] = useState(0);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+
+  useEffect(() => {
+    if (mode !== "forgot" || (forgotStep !== "otp" && forgotStep !== "password")) return;
+    if (otpSecondsLeft <= 0 && resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setOtpSecondsLeft((s) => (s > 0 ? s - 1 : 0));
+      setResendCooldown((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [mode, forgotStep, otpSecondsLeft, resendCooldown]);
+
+  function resetForgotState() {
+    setForgotStep("email");
+    setOtp("");
+    setOtpSecondsLeft(0);
+    setResendCooldown(0);
+    setNewPassword("");
+    setConfirmPassword("");
+  }
+
+  async function requestResetOtp(emailRaw: string) {
+    const email = emailRaw.trim().toLowerCase();
+    const res = await apiRequest<{
+      ok: boolean;
+      message?: string;
+      expires_in_seconds?: number;
+      resend_after_seconds?: number;
+    }>("/api/auth/forgot-password", {
+      method: "POST",
+      body: { email },
+    });
+    setIdentifier(email);
+    setOtp("");
+    setOtpSecondsLeft(res.expires_in_seconds ?? 180);
+    setResendCooldown(res.resend_after_seconds ?? 30);
+    setForgotStep("otp");
+    toast.success(
+      res.message || "If an account exists for that email, a 6-digit OTP has been sent.",
+    );
+  }
+
+  async function onForgotSubmit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const email = identifier.trim().toLowerCase();
+      if (forgotStep === "email") {
+        await requestResetOtp(email);
+      } else if (forgotStep === "otp") {
+        if (!/^\d{6}$/.test(otp)) {
+          toast.error("Please enter the 6-digit OTP sent to your email.");
+          return;
+        }
+        await apiRequest<{ ok: boolean; expires_at?: string }>("/api/auth/verify-reset-otp", {
+          method: "POST",
+          body: { email, otp },
+        });
+        toast.success("OTP verified. Enter your new password.");
+        setForgotStep("password");
+      } else {
+        if (newPassword.length < 8) {
+          toast.error("Password must be at least 8 characters.");
+          return;
+        }
+        if (newPassword !== confirmPassword) {
+          toast.error("Passwords do not match.");
+          return;
+        }
+        const res = await apiRequest<{ ok: boolean; message?: string }>("/api/auth/reset-password", {
+          method: "POST",
+          body: { email, otp, new_password: newPassword },
+        });
+        toast.success(res.message || "Password reset successfully. Please sign in.");
+        resetForgotState();
+        setPassword("");
+        setMode("signin");
+      }
+    } catch (error) {
+      if (error instanceof ApiError) {
+        toast.error(error.message);
+        if (
+          error.code === "OTP_EXPIRED" ||
+          error.code === "OTP_LOCKED" ||
+          error.code === "OTP_NOT_FOUND" ||
+          error.code === "OTP_USED"
+        ) {
+          setForgotStep("otp");
+          setOtp("");
+          if (error.code === "OTP_EXPIRED") setOtpSecondsLeft(0);
+        }
+      } else {
+        toast.error("Could not reach the server. Please wait a moment and try again.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onResendOtp() {
+    if (resendCooldown > 0 || busy) return;
+    setBusy(true);
+    try {
+      await requestResetOtp(identifier);
+    } catch (error) {
+      toast.error(
+        error instanceof ApiError
+          ? error.message
+          : "Could not resend OTP right now. Please try again.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (isWorkerPortal) setMode("signin");
@@ -153,14 +281,138 @@ function AuthPage() {
               ? "Sign in with your contractor email to manage workers, attendance and payments."
               : mode === "signup"
                 ? "For contractors only. Worker logins are created by their contractor."
-                : "Email password reset requires an email provider (SMTP/Resend). Once signed in, contractors can change their password via the API."}
+                : forgotStep === "email"
+                  ? "Enter your registered contractor email. Digital Hajari Card will send a 6-digit OTP valid for 3 minutes."
+                  : forgotStep === "otp"
+                    ? `Enter the 6-digit OTP sent to ${identifier}. It expires in 3 minutes.`
+                    : "Choose a new password (at least 8 characters) for your Digital Hajari Card account."}
         </p>
 
         {!isWorkerPortal && mode === "forgot" ? (
-          <div className="mt-6 rounded-md border bg-accent p-4 text-sm text-accent-foreground">
-            Self-service password reset emails are not enabled on this deployment yet. Contact your
-            administrator to reset a contractor account password.
-          </div>
+          <form onSubmit={onForgotSubmit} className="mt-6 space-y-4">
+            {forgotStep === "email" ? (
+              <div className="space-y-1.5">
+                <Label htmlFor="forgotEmail">Contractor Email</Label>
+                <Input
+                  id="forgotEmail"
+                  required
+                  type="email"
+                  autoComplete="email"
+                  autoCapitalize="none"
+                  placeholder="name@example.com"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                />
+              </div>
+            ) : forgotStep === "otp" ? (
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="resetOtp">6-digit OTP</Label>
+                  <div className="flex justify-center pt-1">
+                    <InputOTP
+                      id="resetOtp"
+                      maxLength={6}
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      autoComplete="one-time-code"
+                      value={otp}
+                      onChange={(value) => setOtp(value.replace(/\D/g, "").slice(0, 6))}
+                    >
+                      <InputOTPGroup>
+                        <InputOTPSlot index={0} />
+                        <InputOTPSlot index={1} />
+                        <InputOTPSlot index={2} />
+                        <InputOTPSlot index={3} />
+                        <InputOTPSlot index={4} />
+                        <InputOTPSlot index={5} />
+                      </InputOTPGroup>
+                    </InputOTP>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <span>
+                    {otpSecondsLeft > 0 ? (
+                      <>
+                        Expires in{" "}
+                        <span className="font-medium text-foreground">
+                          {formatCountdown(otpSecondsLeft)}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="font-medium text-destructive">
+                        OTP expired. Please resend.
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={resendCooldown > 0 || busy}
+                    className="text-primary underline-offset-4 hover:underline disabled:cursor-not-allowed disabled:text-muted-foreground disabled:no-underline"
+                    onClick={() => void onResendOtp()}
+                  >
+                    {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : "Resend OTP"}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                  onClick={() => {
+                    setForgotStep("email");
+                    setOtp("");
+                  }}
+                >
+                  Use a different email
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="space-y-1.5">
+                  <Label htmlFor="newPassword">New password</Label>
+                  <Input
+                    id="newPassword"
+                    required
+                    type="password"
+                    minLength={8}
+                    maxLength={72}
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="confirmPassword">Confirm new password</Label>
+                  <Input
+                    id="confirmPassword"
+                    required
+                    type="password"
+                    minLength={8}
+                    maxLength={72}
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {otpSecondsLeft > 0
+                    ? `Time left to finish reset: ${formatCountdown(otpSecondsLeft)}`
+                    : "Your OTP has expired. Resend a new OTP if submission fails."}
+                </p>
+              </>
+            )}
+            <Button
+              type="submit"
+              className="w-full"
+              disabled={busy || (forgotStep === "otp" && (otp.length !== 6 || otpSecondsLeft <= 0))}
+            >
+              {busy
+                ? "Please wait…"
+                : forgotStep === "email"
+                  ? "Send OTP"
+                  : forgotStep === "otp"
+                    ? "Verify OTP"
+                    : "Reset password"}
+            </Button>
+          </form>
         ) : (
           <form onSubmit={onSubmit} className="mt-6 space-y-4">
             {!isWorkerPortal && mode === "signup" ? (
@@ -235,7 +487,10 @@ function AuthPage() {
             <button
               type="button"
               className="text-primary underline-offset-4 hover:underline"
-              onClick={() => setMode("signin")}
+              onClick={() => {
+                resetForgotState();
+                setMode("signin");
+              }}
             >
               Back to contractor login
             </button>
@@ -251,7 +506,10 @@ function AuthPage() {
               <button
                 type="button"
                 className="text-primary underline-offset-4 hover:underline"
-                onClick={() => setMode("forgot")}
+                onClick={() => {
+                  resetForgotState();
+                  setMode("forgot");
+                }}
               >
                 Forgot password?
               </button>

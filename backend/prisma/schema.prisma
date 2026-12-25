@@ -41,9 +41,10 @@ model User {
   workerProfile   Worker?          @relation("WorkerUser")
   locations       Location[]
   attendance      Attendance[]
-  payments        Payment[]
-  advances        Advance[]
-  workAssignments WorkAssignment[]
+  payments          Payment[]
+  advances          Advance[]
+  workAssignments   WorkAssignment[]
+  passwordResetOtps PasswordResetOtp[]
 
   @@index([role])
   @@map("users")
@@ -172,4 +173,21 @@ model Advance {
   @@index([workerId, txnDate(sort: Desc), id])
   @@index([contractorId, txnDate(sort: Desc), id])
   @@map("advances")
+}
+
+model PasswordResetOtp {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  email      String    @db.VarChar(254)
+  otpHash    String    @map("otp_hash")
+  attempts   Int       @default(0)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt DateTime? @map("consumed_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([email, createdAt(sort: Desc)])
+  @@index([userId])
+  @@map("password_reset_otps")
 }
